@@ -31,11 +31,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import digest as digest_mod
 import feeds
 import llm
+import phase0
 import scoring
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEEN_PATH = os.path.join(HERE, "seen.json")
 STATE_PATH = os.path.join(HERE, "state.json")
+BRIEFS_PATH = os.path.join(HERE, "phase0_briefs.json")
+MAX_BRIEFS = 20
 
 PORT = int(os.environ.get("PORT", "8080"))
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL_SECONDS", "21600"))  # 6h
@@ -46,6 +49,7 @@ _state = {
     "programs": [],          # scored + assessed new programs (latest run)
     "feed_status": {},       # feeds.FEED_STATUS snapshot
     "runs": 0, "total_new_seen": 0,
+    "phase0_briefs": [],     # auto deep-dives, newest first (max 20)
 }
 
 
@@ -63,6 +67,22 @@ def _save_seen(seen):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(seen, fh, indent=1, sort_keys=True)
     os.replace(tmp, SEEN_PATH)
+
+
+def _load_briefs():
+    try:
+        with open(BRIEFS_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_briefs(briefs):
+    tmp = BRIEFS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(briefs, fh, indent=1)
+    os.replace(tmp, BRIEFS_PATH)
 
 
 def _save_state():
@@ -132,6 +152,38 @@ def run_check():
             -p["result"]["score"],
             p.get("name") or "",
         ))
+
+        # --- auto Phase-0 briefs: every GO + the round's top 3 by score.
+        # fresh is already sorted GO-first then score desc, so the top 3
+        # are fresh[:3]; GO programs are always included whatever their
+        # rank. A program is only re-briefed when its brief key moves
+        # (slug + feed updated_at). A failed brief never breaks the run.
+        briefs = _load_briefs()
+        have_keys = {b.get("brief_key") for b in briefs}
+        picks, picked = [], set()
+        for p in fresh:
+            k = _key(p)
+            if k in picked:
+                continue
+            if p["result"]["verdict"] == "GO" or len(picks) < 3:
+                picked.add(k)
+                picks.append(p)
+        for i, p in enumerate(picks):
+            if phase0.brief_key(p) in have_keys:
+                continue
+            if i:
+                time.sleep(1)  # pace program-page fetches; don't burst the host
+            try:
+                brief = phase0.build_brief(p, {"price_lookup": price_lookup})
+            except Exception as exc:  # noqa: BLE001 — brief failure is not fatal
+                print(f"[{now_iso}] phase0 brief FAILED for {_key(p)}: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
+                continue
+            briefs.insert(0, brief)
+            have_keys.add(brief["brief_key"])
+        briefs = briefs[:MAX_BRIEFS]
+        _save_briefs(briefs)
+
         _save_seen(seen)
         summary = {
             "checked_at": now_iso,
@@ -141,6 +193,7 @@ def run_check():
             "programs_fetched": len(programs),
             "new_programs": len(fresh),
             "go": sum(1 for p in fresh if p["result"]["verdict"] == "GO"),
+            "phase0_briefs": len(briefs),
             "duration_s": round(time.time() - started, 1),
         }
         with _state_lock:
@@ -150,6 +203,7 @@ def run_check():
                 "runs": _state["runs"] + 1,
                 "total_new_seen": len(seen),
                 "last_summary": summary,
+                "phase0_briefs": briefs,
             })
             _save_state()
         print(f"[{now_iso}] check done: {summary}", flush=True)
@@ -187,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                 snap = dict(_state)
             page = digest_mod.render(
                 snap["programs"], snap["feed_status"],
+                briefs=snap.get("phase0_briefs") or [],
                 next_hours=CHECK_INTERVAL // 3600)
             self._send(200, page, "text/html; charset=utf-8")
         elif self.path == "/health":
